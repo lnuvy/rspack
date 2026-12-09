@@ -1,21 +1,20 @@
 #![allow(clippy::only_used_in_recursion)]
 use std::{
-  borrow::Cow,
   collections::VecDeque,
   sync::{Arc, OnceLock},
 };
 
+use itertools::Itertools;
 use rayon::prelude::*;
-use rspack_collections::{
-  IdentifierDashMap, IdentifierIndexSet, IdentifierMap, IdentifierSet, SsoHashSet,
-};
+use rspack_collections::{IdentifierIndexSet, IdentifierMap, IdentifierSet, SsoHashSet};
 use rspack_core::{
-  BoxModule, ChunkUkey, Compilation, CompilationOptimizeChunkModules, ConstDependency,
+  BoxModule, ChunkUkey, Compilation, CompilationOptimizeChunkModules, ConstDependency, Context,
   DependenciesBlock, Dependency, DependencyId, DependencyType, ExportInfoData, ExportMode,
   ExportProvided, ExportsInfoArtifact, GetTargetResult, ImportPhase, LibIdentOptions, Logger,
   ModuleGraph, ModuleGraphCacheArtifact, ModuleGraphConnection, ModuleGraphConnectionId,
-  ModuleGraphModule, ModuleIdentifier, NormalModule, OptimizationBailoutItem, Plugin,
-  RuntimeCondition, RuntimeSpec, RuntimeSpecMap, SideEffectsStateArtifact, SourceType,
+  ModuleGraphModule, ModuleIdentifier, NormalModule, OptimizationBailoutItem,
+  OptimizationBailoutReason, Plugin, RuntimeCondition, RuntimeSpec, RuntimeSpecMap,
+  SideEffectsStateArtifact, SourceType,
   concatenated_module::{
     ConcatenatedInnerModule, ConcatenatedModule, RootModuleContext, is_esm_dep_like,
   },
@@ -25,16 +24,12 @@ use rspack_core::{
 use rspack_error::{Result, ToStringResultToRspackResultExt};
 use rspack_hook::{plugin, plugin_hook};
 use rspack_util::itoa;
-use rustc_hash::FxHashSet as HashSet;
+use rustc_hash::{FxHashMap, FxHashSet as HashSet};
 
 use crate::{
   dependency::ESMExportImportedSpecifierDependency,
   parser_and_generator::JavaScriptParserAndGenerator,
 };
-
-fn format_bailout_reason(msg: &str) -> String {
-  format!("ModuleConcatenation bailout: {msg}")
-}
 
 fn is_plain_export_star(
   dependency: &ESMExportImportedSpecifierDependency,
@@ -175,201 +170,184 @@ fn get_ignorable_dynamic_star_export_dependencies(
     .collect()
 }
 
-#[derive(Clone, Debug)]
-enum Warning {
-  Id(ModuleIdentifier),
-  Problem(ConcatenationProblem),
-}
-
-#[derive(Clone, Debug)]
+// A failure can propagate through several importers. Only clone IDs and
+// shared references while searching for a group.
+#[derive(Debug, Clone)]
 enum ConcatenationProblem {
+  Ineligible {
+    module: ModuleIdentifier,
+    reason: Option<Arc<str>>,
+  },
   MissingChunks {
     module: ModuleIdentifier,
-    root_chunks: Arc<SsoHashSet<ChunkUkey>>,
+    root_chunks: Arc<NamedChunks>,
+    module_chunks: Arc<NamedChunks>,
   },
-  ReferencedFromNonModule {
+  ReferencedFromNonModule(ModuleIdentifier),
+  ReferencedFromDifferentChunks {
     module: ModuleIdentifier,
+    root_chunks: Arc<SsoHashSet<ChunkUkey>>,
+    importers: Arc<[ChunkImporter]>,
   },
   RuntimeDependent {
     module: ModuleIdentifier,
-    expected_runtime: RuntimeSpec,
-    modules: Arc<[(ModuleIdentifier, RuntimeCondition)]>,
-  },
-  ReferencedFromDifferentChunks {
-    module: ModuleIdentifier,
-    chunk_modules: Arc<DifferentChunkModules>,
+    references: Arc<RuntimeReferences>,
   },
   UnsupportedSyntax {
     module: ModuleIdentifier,
-    modules: Arc<[(ModuleIdentifier, Vec<String>)]>,
+    references: Arc<UnsupportedReferences>,
   },
 }
 
-impl ConcatenationProblem {
-  fn module(&self) -> ModuleIdentifier {
-    match self {
-      Self::MissingChunks { module, .. }
-      | Self::ReferencedFromNonModule { module }
-      | Self::RuntimeDependent { module, .. }
-      | Self::ReferencedFromDifferentChunks { module, .. }
-      | Self::UnsupportedSyntax { module, .. } => *module,
-    }
-  }
+#[derive(Debug)]
+struct RuntimeReferences {
+  expected: RuntimeSpec,
+  origins: Vec<(ModuleIdentifier, RuntimeSpec)>,
+  message: OnceLock<String>,
+}
 
-  fn collect_readable_identifier_modules(&self, modules: &mut IdentifierSet) {
-    modules.insert(self.module());
-    match self {
-      Self::RuntimeDependent {
-        modules: origin_modules,
-        ..
-      } => {
-        modules.extend(origin_modules.iter().map(|(module, _)| *module));
-      }
-      Self::ReferencedFromDifferentChunks { chunk_modules, .. } => {
-        modules.extend(
-          chunk_modules
-            .incoming_modules
-            .iter()
-            .map(|incoming_module| incoming_module.module_identifier),
-        );
-      }
-      Self::UnsupportedSyntax {
-        modules: origin_modules,
-        ..
-      } => {
-        modules.extend(origin_modules.iter().map(|(module, _)| *module));
-      }
-      Self::MissingChunks { .. } | Self::ReferencedFromNonModule { .. } => {}
-    }
-  }
+#[derive(Debug)]
+struct UnsupportedReferences {
+  origins: Vec<(ModuleIdentifier, DependencyType)>,
+  message: OnceLock<String>,
+}
 
-  fn format(&self, module_graph: &ModuleGraph, compilation: &Compilation) -> String {
-    let module = self.module();
-    let module_readable_identifier = get_cached_readable_identifier(
-      &module,
-      module_graph,
-      &compilation.module_static_cache,
-      &compilation.options.context,
-    );
+// Concatenation changes chunk membership. Share the original names only
+// between warnings that need to list missing chunks.
+#[derive(Debug)]
+struct NamedChunks {
+  names: FxHashMap<ChunkUkey, Option<Box<str>>>,
+  all: OnceLock<String>,
+}
 
-    match self {
-      Self::MissingChunks { root_chunks, .. } => {
-        let chunk_by_ukey = &compilation.build_chunk_graph_artifact.chunk_by_ukey;
-        let chunk_graph = &compilation.build_chunk_graph_artifact.chunk_graph;
-        let module_chunks = chunk_graph.get_module_chunks(module);
-        let mut missing_chunks = root_chunks
-          .iter()
-          .filter(|chunk| !module_chunks.contains(*chunk))
-          .map(|chunk| {
-            chunk_by_ukey
-              .expect_get(chunk)
-              .name()
-              .unwrap_or("unnamed chunk(s)")
-              .to_string()
-          })
-          .collect::<Vec<_>>();
-        missing_chunks.sort_unstable();
-        let mut chunks = module_chunks
-          .iter()
-          .map(|chunk| {
-            chunk_by_ukey
-              .expect_get(chunk)
-              .name()
-              .unwrap_or("unnamed chunk(s)")
-              .to_string()
-          })
-          .collect::<Vec<_>>();
-        chunks.sort_unstable();
-        format!(
-          "Module {} is not in the same chunk(s) (expected in chunk(s) {}, module is in chunk(s) {})",
-          module_readable_identifier,
-          missing_chunks.join(", "),
-          chunks.join(", ")
-        )
-      }
-      Self::ReferencedFromNonModule { .. } => {
-        format!("Module {module_readable_identifier} is referenced")
-      }
-      Self::RuntimeDependent {
-        expected_runtime,
-        modules,
-        ..
-      } => {
-        format!(
-          "Module {} is runtime-dependent referenced by these modules: {}",
-          module_readable_identifier,
-          modules
-            .iter()
-            .map(|(origin_module, runtime_condition)| {
-              let readable_identifier = get_cached_readable_identifier(
-                origin_module,
-                module_graph,
-                &compilation.module_static_cache,
-                &compilation.options.context,
-              );
-              format!(
-                "{} (expected runtime {}, module is only referenced in {})",
-                readable_identifier,
-                expected_runtime,
-                runtime_condition.as_spec().expect("should be spec")
-              )
-            })
-            .collect::<Vec<_>>()
-            .join(", ")
-        )
-      }
-      Self::ReferencedFromDifferentChunks { chunk_modules, .. } => {
-        let mut names: Vec<_> = chunk_modules
-          .modules(compilation)
-          .iter()
-          .map(|module| {
-            get_cached_readable_identifier(
-              module,
-              module_graph,
-              &compilation.module_static_cache,
-              &compilation.options.context,
-            )
-          })
-          .collect();
-        names.sort();
-        format!(
-          "Module {} is referenced from different chunks by these modules: {}",
-          module_readable_identifier,
-          names.join(", ")
-        )
-      }
-      Self::UnsupportedSyntax { modules, .. } => {
-        let names = modules
-          .iter()
-          .map(|(origin_module, dependency_names)| {
-            let readable_identifier = get_cached_readable_identifier(
-              origin_module,
-              module_graph,
-              &compilation.module_static_cache,
-              &compilation.options.context,
-            );
-            format!(
-              "{} (referenced with {})",
-              readable_identifier,
-              dependency_names.join(",")
-            )
-          })
-          .collect::<Vec<_>>();
-
-        format!(
-          "Module {} is referenced from these modules with unsupported syntax: {}",
-          module_readable_identifier,
-          names.join(", ")
-        )
-      }
-    }
+impl NamedChunks {
+  fn sorted_names(&self, exclude: Option<&Self>) -> String {
+    self
+      .names
+      .iter()
+      .filter(|(key, _)| exclude.is_none_or(|other| !other.names.contains_key(key)))
+      .map(|(_, name)| name.as_deref().unwrap_or("unnamed chunk(s)"))
+      .sorted_unstable()
+      .as_slice()
+      .join(", ")
   }
 }
 
-impl Warning {
-  fn collect_readable_identifier_modules(&self, modules: &mut IdentifierSet) {
-    if let Self::Problem(problem) = self {
-      problem.collect_readable_identifier_modules(modules);
+#[derive(Debug)]
+struct ChunkImporter {
+  module: ModuleIdentifier,
+  chunks: Arc<SsoHashSet<ChunkUkey>>,
+  name: OnceLock<String>,
+}
+
+#[derive(Debug)]
+struct ConcatenationWarning {
+  candidate: ModuleIdentifier,
+  problem: ConcatenationProblem,
+}
+
+impl OptimizationBailoutReason for ConcatenationWarning {
+  fn message(&self, graph: &ModuleGraph, context: &Context) -> String {
+    const PREFIX: &str = "ModuleConcatenation bailout: Cannot concat with ";
+    let candidate = self.candidate.as_str();
+    let name = |id| {
+      graph
+        .module_by_identifier(&id)
+        .expect("should have module")
+        .readable_identifier(context)
+        .into_owned()
+    };
+    match &self.problem {
+      ConcatenationProblem::Ineligible { module, reason } => {
+        let mut message = [PREFIX, candidate].concat();
+        if *module != self.candidate {
+          message.push_str(" because of ");
+          message.push_str(module.as_str());
+        }
+        if let Some(reason) = reason {
+          message.push_str(": ");
+          message.push_str(reason);
+        }
+        message
+      }
+      ConcatenationProblem::MissingChunks {
+        module,
+        root_chunks,
+        module_chunks,
+      } => {
+        let all = module_chunks
+          .all
+          .get_or_init(|| module_chunks.sorted_names(None));
+        format!(
+          "{PREFIX}{candidate}: Module {} is not in the same chunk(s) (expected in chunk(s) {}, module is in chunk(s) {all})",
+          name(*module),
+          root_chunks.sorted_names(Some(module_chunks)),
+        )
+      }
+      ConcatenationProblem::ReferencedFromNonModule(module) => format!(
+        "{PREFIX}{candidate}: Module {} is referenced",
+        name(*module)
+      ),
+      ConcatenationProblem::ReferencedFromDifferentChunks {
+        module,
+        root_chunks,
+        importers,
+      } => {
+        let names = importers
+          .iter()
+          .filter(|origin| !root_chunks.is_subset(&origin.chunks))
+          .map(|origin| origin.name.get_or_init(|| name(origin.module)).as_str())
+          .sorted_unstable()
+          .as_slice()
+          .join(", ");
+        format!(
+          "{PREFIX}{candidate}: Module {} is referenced from different chunks by these modules: {names}",
+          name(*module)
+        )
+      }
+      ConcatenationProblem::RuntimeDependent { module, references } => {
+        let detail = references.message.get_or_init(|| {
+          let names = references
+            .origins
+            .iter()
+            .map(|(origin, condition)| {
+              format!(
+                "{} (expected runtime {}, module is only referenced in {})",
+                name(*origin),
+                references.expected,
+                condition
+              )
+            })
+            .join(", ");
+          format!(
+            "Module {} is runtime-dependent referenced by these modules: {names}",
+            name(*module)
+          )
+        });
+        [PREFIX, candidate, ": ", detail].concat()
+      }
+      ConcatenationProblem::UnsupportedSyntax { module, references } => {
+        let detail = references.message.get_or_init(|| {
+          let names = references
+            .origins
+            .iter()
+            .chunk_by(|(origin, _)| *origin)
+            .into_iter()
+            .map(|(origin, types)| {
+              format!(
+                "{} (referenced with {})",
+                name(origin),
+                types.map(|(_, ty)| ty.as_str()).sorted_unstable().join(",")
+              )
+            })
+            .join(", ");
+          format!(
+            "Module {} is referenced from these modules with unsupported syntax: {names}",
+            name(*module)
+          )
+        });
+        [PREFIX, candidate, ": ", detail].concat()
+      }
     }
   }
 }
@@ -379,7 +357,6 @@ pub struct ConcatConfiguration {
   pub root_module: ModuleIdentifier,
   runtime: Option<RuntimeSpec>,
   modules: IdentifierIndexSet,
-  warnings: IdentifierMap<Warning>,
 }
 
 impl ConcatConfiguration {
@@ -391,7 +368,6 @@ impl ConcatConfiguration {
       root_module,
       runtime,
       modules,
-      warnings: IdentifierMap::default(),
     }
   }
 
@@ -405,16 +381,6 @@ impl ConcatConfiguration {
 
   fn is_empty(&self) -> bool {
     self.modules.len() == 1
-  }
-
-  fn add_warning(&mut self, module: ModuleIdentifier, problem: Warning) {
-    self.warnings.insert(module, problem);
-  }
-
-  fn into_warnings_sorted(self) -> Vec<(ModuleIdentifier, Warning)> {
-    let mut sorted_warnings: Vec<_> = self.warnings.into_iter().collect();
-    sorted_warnings.sort_by_key(|(id, _)| *id);
-    sorted_warnings
   }
 
   fn get_modules(&self) -> &IdentifierIndexSet {
@@ -436,9 +402,7 @@ impl ConcatConfiguration {
 
 #[plugin]
 #[derive(Debug, Default)]
-pub struct ModuleConcatenationPlugin {
-  bailout_reason_map: IdentifierDashMap<Arc<Cow<'static, str>>>,
-}
+pub struct ModuleConcatenationPlugin;
 
 #[derive(Default)]
 pub struct RuntimeIdentifierCache<T> {
@@ -457,6 +421,7 @@ struct ConcatenationSearchContext<'a> {
   root_chunks: &'a Arc<SsoHashSet<ChunkUkey>>,
   runtime: &'a RuntimeSpec,
   possible_modules: &'a IdentifierSet,
+  inner_reasons: &'a IdentifierMap<Arc<str>>,
   module_cache: &'a IdentifierMap<NoRuntimeModuleCache>,
 }
 
@@ -475,7 +440,7 @@ impl ConcatenationSearchContext<'_> {
 
 struct ConcatenationSearchState<'a> {
   candidates: &'a mut IdentifierSet,
-  failure_cache: &'a mut IdentifierMap<Warning>,
+  failure_cache: &'a mut IdentifierMap<ConcatenationProblem>,
   incoming_modules_cache: &'a mut RuntimeIdentifierCache<IncomingModulesCacheEntry>,
   statistics: &'a mut Statistics,
   imports_cache: &'a mut RuntimeIdentifierCache<Arc<[ModuleIdentifier]>>,
@@ -483,7 +448,8 @@ struct ConcatenationSearchState<'a> {
 
 #[derive(Default)]
 struct RootSearchScratch {
-  failure_cache: IdentifierMap<Warning>,
+  failure_cache: IdentifierMap<ConcatenationProblem>,
+  warnings: Vec<ConcatenationWarning>,
   candidates_visited: IdentifierSet,
   candidates: VecDeque<ModuleIdentifier>,
   import_candidates: IdentifierSet,
@@ -492,9 +458,25 @@ struct RootSearchScratch {
 impl RootSearchScratch {
   fn reset(&mut self) {
     self.failure_cache.clear();
+    self.warnings.clear();
     self.candidates_visited.clear();
     self.candidates.clear();
     self.import_candidates.clear();
+  }
+
+  fn save_warnings(
+    &mut self,
+    root: ModuleIdentifier,
+    groups: &mut Vec<(ModuleIdentifier, Vec<ConcatenationWarning>)>,
+  ) {
+    // A mutable graph lookup may clone the module into the rollback overlay.
+    if self.warnings.is_empty() {
+      return;
+    }
+    self
+      .warnings
+      .sort_unstable_by_key(|warning| warning.candidate);
+    groups.push((root, std::mem::take(&mut self.warnings)));
   }
 }
 
@@ -525,62 +507,6 @@ impl<T> RuntimeIdentifierCache<T> {
 }
 
 impl ModuleConcatenationPlugin {
-  fn format_bailout_warning(
-    &self,
-    module: ModuleIdentifier,
-    warning: &Warning,
-    module_graph: &ModuleGraph,
-    compilation: &Compilation,
-  ) -> String {
-    match warning {
-      Warning::Problem(problem) => format_bailout_reason(&format!(
-        "Cannot concat with {module}: {}",
-        problem.format(module_graph, compilation)
-      )),
-      Warning::Id(id) => {
-        let reason = self.get_inner_bailout_reason(id);
-        let reason_with_prefix = match reason {
-          Some(reason) => format!(": {}", *reason),
-          None => String::new(),
-        };
-        if id == &module {
-          format_bailout_reason(&format!("Cannot concat with {module}{reason_with_prefix}"))
-        } else {
-          format_bailout_reason(&format!(
-            "Cannot concat with {module} because of {id}{reason_with_prefix}"
-          ))
-        }
-      }
-    }
-  }
-
-  fn set_bailout_reason(
-    &self,
-    module: &ModuleIdentifier,
-    reason: Cow<'static, str>,
-    mg: &mut ModuleGraph,
-  ) {
-    self.set_inner_bailout_reason(module, reason.clone());
-    mg.get_optimization_bailout_mut(module)
-      .push(OptimizationBailoutItem::Message(format_bailout_reason(
-        &reason,
-      )));
-  }
-
-  fn set_inner_bailout_reason(&self, module: &ModuleIdentifier, reason: Cow<'static, str>) {
-    self.bailout_reason_map.insert(*module, Arc::new(reason));
-  }
-
-  fn get_inner_bailout_reason(
-    &self,
-    module_id: &ModuleIdentifier,
-  ) -> Option<Arc<Cow<'static, str>>> {
-    self
-      .bailout_reason_map
-      .get(module_id)
-      .map(|reason| reason.clone())
-  }
-
   fn get_imports(
     mg: &ModuleGraph,
     artifacts: &ModuleGraphArtifacts,
@@ -652,37 +578,24 @@ impl ModuleConcatenationPlugin {
     state: &mut ConcatenationSearchState<'_>,
     module_id: ModuleIdentifier,
     cached: &NoRuntimeModuleCache,
-  ) -> std::result::Result<CachedIncomingModules, RuntimeDependentBailout> {
+  ) -> IncomingModulesCacheEntry {
     if let Some(incomings) = state
       .incoming_modules_cache
       .get(&module_id, Some(context.runtime))
     {
-      return match incomings {
-        IncomingModulesCacheEntry::Modules(incomings) => Ok(incomings.clone()),
-        IncomingModulesCacheEntry::RuntimeDependent(bailout) => Err(bailout.clone()),
-      };
+      return incomings.clone();
     }
-
     let incoming_modules = Self::compute_incoming_modules(context, cached);
-    match &incoming_modules {
-      Ok(incomings) => state.incoming_modules_cache.insert(
-        module_id,
-        Some(context.runtime),
-        IncomingModulesCacheEntry::Modules(incomings.clone()),
-      ),
-      Err(bailout) => state.incoming_modules_cache.insert(
-        module_id,
-        Some(context.runtime),
-        IncomingModulesCacheEntry::RuntimeDependent(bailout.clone()),
-      ),
-    }
+    state
+      .incoming_modules_cache
+      .insert(module_id, Some(context.runtime), incoming_modules.clone());
     incoming_modules
   }
 
   fn compute_incoming_modules(
     context: &ConcatenationSearchContext<'_>,
     cached: &NoRuntimeModuleCache,
-  ) -> std::result::Result<CachedIncomingModules, RuntimeDependentBailout> {
+  ) -> IncomingModulesCacheEntry {
     let compilation = context.compilation;
     let runtime = context.runtime;
     let module_cache = context.module_cache;
@@ -691,6 +604,7 @@ impl ModuleConcatenationPlugin {
     let module_graph = compilation.get_module_graph();
     let module_graph_artifacts = context.module_graph_artifacts();
     let mut modules = Vec::with_capacity(cached.incomings.from_modules.len());
+    let mut non_esm = Vec::new();
 
     let needs_runtime_condition = runtime.len() > 1;
     // Keep the common single-runtime path free of the per-origin connection vectors that the
@@ -722,7 +636,6 @@ impl ModuleConcatenationPlugin {
         }
 
         let mut has_active_connection = false;
-        let mut has_non_esm_connection = false;
         for connection in connections {
           if is_connection_active_in_runtime(
             connection,
@@ -732,15 +645,14 @@ impl ModuleConcatenationPlugin {
             &module_graph_artifacts,
           ) {
             has_active_connection = true;
-            has_non_esm_connection |= !connection.is_esm;
+            if let Some(ty) = connection.non_esm {
+              non_esm.push((*origin_module, ty));
+            }
           }
         }
 
         if has_active_connection {
-          modules.push(CachedIncomingModule {
-            module_identifier: *origin_module,
-            has_non_esm_connection,
-          });
+          modules.push(*origin_module);
         }
       }
     } else {
@@ -785,12 +697,12 @@ impl ModuleConcatenationPlugin {
           .collect::<Vec<_>>();
 
         if !active_connections.is_empty() {
-          modules.push(CachedIncomingModule {
-            module_identifier: *origin_module,
-            has_non_esm_connection: active_connections
+          modules.push(*origin_module);
+          non_esm.extend(
+            active_connections
               .iter()
-              .any(|connection| !connection.is_esm),
-          });
+              .filter_map(|connection| connection.non_esm.map(|ty| (*origin_module, ty))),
+          );
           incoming_connections_from_modules.push((*origin_module, active_connections));
         }
       }
@@ -827,29 +739,31 @@ impl ModuleConcatenationPlugin {
           }
         }
 
-        if current_runtime_condition != RuntimeCondition::Boolean(false) {
-          runtime_dependent_modules.push((*origin_module, current_runtime_condition));
+        if let RuntimeCondition::Spec(condition) = current_runtime_condition {
+          runtime_dependent_modules.push((*origin_module, condition));
         }
       }
 
       if !runtime_dependent_modules.is_empty() {
-        return Err(RuntimeDependentBailout {
-          expected_runtime: runtime.clone(),
-          modules: Arc::from(runtime_dependent_modules),
-        });
+        return Err(Arc::new(RuntimeReferences {
+          expected: runtime.clone(),
+          origins: runtime_dependent_modules,
+          message: OnceLock::new(),
+        }));
       }
     }
 
-    let modules: Arc<[CachedIncomingModule]> = Arc::from(modules);
-    let mut module_identifiers = modules
-      .iter()
-      .map(|incoming_module| incoming_module.module_identifier)
-      .collect::<Vec<_>>();
-    module_identifiers.sort_unstable();
-    Ok(CachedIncomingModules {
+    Ok(Arc::new(CachedIncomingModules {
       modules,
-      module_identifiers: Arc::from(module_identifiers),
-    })
+      sorted_modules: OnceLock::new(),
+      importers: OnceLock::new(),
+      non_esm: (!non_esm.is_empty()).then(|| {
+        Arc::new(UnsupportedReferences {
+          origins: non_esm,
+          message: OnceLock::new(),
+        })
+      }),
+    }))
   }
 
   fn try_to_add(
@@ -858,7 +772,7 @@ impl ModuleConcatenationPlugin {
     config: &mut ConcatConfiguration,
     module_id: &ModuleIdentifier,
     rollback_on_failure: bool,
-  ) -> Option<Warning> {
+  ) -> Option<ConcatenationProblem> {
     if let Some(cache_entry) = state.failure_cache.get(module_id) {
       state.statistics.cached += 1;
       return Some(cache_entry.clone());
@@ -879,7 +793,10 @@ impl ModuleConcatenationPlugin {
 
     if !context.possible_modules.contains(module_id) {
       state.statistics.invalid_module += 1;
-      let problem = Warning::Id(*module_id);
+      let problem = ConcatenationProblem::Ineligible {
+        module: *module_id,
+        reason: context.inner_reasons.get(module_id).cloned(),
+      };
       state.failure_cache.insert(*module_id, problem.clone());
       return Some(problem);
     }
@@ -888,11 +805,11 @@ impl ModuleConcatenationPlugin {
       .get(module_id)
       .expect("should have module cache");
     if !root_chunks.is_subset(&cached.chunks) {
-      let problem = Warning::Problem(ConcatenationProblem::MissingChunks {
+      let problem = ConcatenationProblem::MissingChunks {
         module: *module_id,
-        root_chunks: Arc::clone(root_chunks),
-      });
-
+        root_chunks: module_cache[&config.root_module].named_chunks(compilation),
+        module_chunks: cached.named_chunks(compilation),
+      };
       state.statistics.incorrect_chunks += 1;
       state.failure_cache.insert(*module_id, problem.clone());
       return Some(problem);
@@ -918,8 +835,7 @@ impl ModuleConcatenationPlugin {
 
       // TODO: ADD module connection explanations
       if has_active_non_modules_connections {
-        let problem =
-          Warning::Problem(ConcatenationProblem::ReferencedFromNonModule { module: *module_id });
+        let problem = ConcatenationProblem::ReferencedFromNonModule(*module_id);
         state.statistics.incorrect_dependency += 1;
         state.failure_cache.insert(*module_id, problem.clone());
         return Some(problem);
@@ -929,81 +845,39 @@ impl ModuleConcatenationPlugin {
     let incoming_modules = match Self::get_incoming_modules(context, state, *module_id, cached) {
       Ok(incoming_modules) => incoming_modules,
       Err(bailout) => {
-        let problem = bailout.warning(*module_id);
+        let problem = ConcatenationProblem::RuntimeDependent {
+          module: *module_id,
+          references: bailout,
+        };
         state.statistics.incorrect_runtime_condition += 1;
         state.failure_cache.insert(*module_id, problem.clone());
         return Some(problem);
       }
     };
 
-    let has_other_chunk_module = incoming_modules.modules.iter().any(|incoming_module| {
-      let origin_module = incoming_module.module_identifier;
-      let origin_cache = module_cache.get(&origin_module);
-      if let Some(origin_cache) = origin_cache {
-        !root_chunks.is_subset(&origin_cache.chunks)
-      } else {
-        !root_chunks.is_subset(chunk_graph.get_module_chunks(origin_module))
-      }
+    let has_other_chunk_module = incoming_modules.modules.iter().any(|&origin| {
+      let chunks = module_cache.get(&origin).map_or_else(
+        || chunk_graph.get_module_chunks(origin),
+        |cached| cached.chunks.as_ref(),
+      );
+      !root_chunks.is_subset(chunks)
     });
 
     if has_other_chunk_module {
       state.statistics.incorrect_chunks_of_importer += 1;
-      let problem = Warning::Problem(ConcatenationProblem::ReferencedFromDifferentChunks {
+      let problem = ConcatenationProblem::ReferencedFromDifferentChunks {
         module: *module_id,
-        chunk_modules: Arc::new(DifferentChunkModules {
-          root_chunks: Arc::clone(root_chunks),
-          incoming_modules: Arc::clone(&incoming_modules.modules),
-          modules: OnceLock::new(),
-        }),
-      });
+        root_chunks: Arc::clone(root_chunks),
+        importers: incoming_modules.chunk_importers(context),
+      };
       state.failure_cache.insert(*module_id, problem.clone());
       return Some(problem);
     }
 
-    let non_esm_modules = incoming_modules
-      .modules
-      .iter()
-      .filter_map(|incoming_module| {
-        incoming_module
-          .has_non_esm_connection
-          .then_some(incoming_module.module_identifier)
-      })
-      .collect::<Vec<_>>();
-
-    if !non_esm_modules.is_empty() {
-      let problem = {
-        let modules = non_esm_modules
-          .iter()
-          .map(|origin_module| {
-            let mut names = incomings
-              .from_modules
-              .get(origin_module)
-              .expect("should have incoming connections")
-              .iter()
-              .filter(|connection| {
-                !connection.is_esm
-                  && is_connection_active_in_runtime(
-                    connection,
-                    Some(runtime),
-                    cached_module_runtime,
-                    module_graph,
-                    &module_graph_artifacts,
-                  )
-              })
-              .map(|item| {
-                let dep = module_graph.dependency_by_id(&item.connection.dependency_id);
-                dep.dependency_type().to_string()
-              })
-              .collect::<Vec<_>>();
-            names.sort();
-            (*origin_module, names)
-          })
-          .collect::<Vec<_>>();
-
-        Warning::Problem(ConcatenationProblem::UnsupportedSyntax {
-          module: *module_id,
-          modules: modules.into(),
-        })
+    if let Some(references) = &incoming_modules.non_esm {
+      let problem = ConcatenationProblem::UnsupportedSyntax {
+        module: *module_id,
+        references: Arc::clone(references),
       };
       state.statistics.incorrect_module_dependency += 1;
       state.failure_cache.insert(*module_id, problem.clone());
@@ -1018,7 +892,13 @@ impl ModuleConcatenationPlugin {
 
     config.add(*module_id);
 
-    for origin_module in incoming_modules.module_identifiers.iter() {
+    // Only recursive search needs a deterministic traversal order.
+    let sorted_modules = incoming_modules.sorted_modules.get_or_init(|| {
+      let mut modules = incoming_modules.modules.clone();
+      modules.sort_unstable();
+      modules
+    });
+    for origin_module in sorted_modules {
       if let Some(problem) = Self::try_to_add(context, state, config, origin_module, false) {
         if let Some(backup) = &backup {
           config.rollback(*backup);
@@ -1165,12 +1045,6 @@ impl ModuleConcatenationPlugin {
         }
         if let Some(unknown_exports) = unknown_exports {
           let cur_bailout_reason = unknown_exports.join(", ");
-          // self.set_bailout_reason(
-          //   &module_id,
-          //   format!("Reexports in this module do not have a static target ({bailout_reason})"),
-          //   &mut module_graph,
-          // );
-
           bailout_reason.push(
             format!("Reexports in this module do not have a static target ({cur_bailout_reason})")
               .into(),
@@ -1204,22 +1078,12 @@ impl ModuleConcatenationPlugin {
 
         if let Some(unknown_provided_exports) = unknown_provided_exports {
           let cur_bailout_reason = unknown_provided_exports.join(", ");
-          // self.set_bailout_reason(
-          //   &module_id,
-          //   format!("List of module exports is dynamic ({bailout_reason})"),
-          //   &mut module_graph,
-          // );
           bailout_reason
             .push(format!("List of module exports is dynamic ({cur_bailout_reason})").into());
           can_be_root = false;
         }
 
         if is_entry_module {
-          // self.set_bailout_reason(
-          //   &module_id,
-          //   "Module is an entry point".to_string(),
-          //   &mut module_graph,
-          // );
           can_be_inner = false;
           bailout_reason.push("Module is an entry point".into());
         }
@@ -1243,6 +1107,7 @@ impl ModuleConcatenationPlugin {
 
     let module_graph = compilation.get_module_graph_mut();
 
+    let mut inner_reasons = IdentifierMap::default();
     for (can_be_root, can_be_inner, module_id, bailout_reason) in res {
       if can_be_root {
         relevant_modules.push(module_id);
@@ -1251,7 +1116,12 @@ impl ModuleConcatenationPlugin {
         possible_inners.insert(module_id);
       }
       for bailout_reason in bailout_reason {
-        self.set_bailout_reason(&module_id, bailout_reason, module_graph);
+        module_graph.get_optimization_bailout_mut(&module_id).push(
+          OptimizationBailoutItem::Message(format!(
+            "ModuleConcatenation bailout: {bailout_reason}"
+          )),
+        );
+        inner_reasons.insert(module_id, Arc::from(bailout_reason));
       }
     }
 
@@ -1397,6 +1267,7 @@ impl ModuleConcatenationPlugin {
           NoRuntimeModuleCache {
             runtime,
             chunks,
+            named_chunks: OnceLock::new(),
             connections,
             incomings,
             number_of_chunks,
@@ -1435,11 +1306,11 @@ impl ModuleConcatenationPlugin {
 
       let mut current_configuration =
         ConcatConfiguration::new(*current_root, active_runtime.clone());
-      let root_chunks = Arc::clone(root_chunks);
 
       root_search_scratch.reset();
       let RootSearchScratch {
         failure_cache,
+        warnings,
         candidates_visited,
         candidates,
         import_candidates,
@@ -1468,8 +1339,9 @@ impl ModuleConcatenationPlugin {
 
       let search_context = ConcatenationSearchContext {
         compilation,
-        root_chunks: &root_chunks,
+        root_chunks,
         runtime,
+        inner_reasons: &inner_reasons,
         possible_modules: &possible_inners,
         module_cache: &modules_without_runtime_cache,
       };
@@ -1497,8 +1369,11 @@ impl ModuleConcatenationPlugin {
         };
         match result {
           Some(problem) => {
-            failure_cache.insert(imp, problem.clone());
-            current_configuration.add_warning(imp, problem);
+            // Each candidate is visited once. Only rejected groups publish warnings.
+            warnings.push(ConcatenationWarning {
+              candidate: imp,
+              problem,
+            });
           }
           _ => {
             import_candidates.iter().for_each(|c: &ModuleIdentifier| {
@@ -1529,10 +1404,7 @@ impl ModuleConcatenationPlugin {
           })
         {
           stats_empty_configurations += 1;
-          empty_config_warnings.push((
-            current_configuration.root_module,
-            current_configuration.into_warnings_sorted(),
-          ));
+          root_search_scratch.save_warnings(*current_root, &mut empty_config_warnings);
           continue;
         }
         stats_size_sum += modules.len();
@@ -1546,11 +1418,13 @@ impl ModuleConcatenationPlugin {
         concat_configurations.push(current_configuration);
       } else {
         stats_empty_configurations += 1;
-        empty_config_warnings.push((*current_root, current_configuration.into_warnings_sorted()));
+        root_search_scratch.save_warnings(*current_root, &mut empty_config_warnings);
       }
     }
     logger.time_end(start);
 
+    drop(inner_reasons);
+    drop(incoming_modules_cache);
     rayon::spawn(move || drop(modules_without_runtime_cache));
 
     if !concat_configurations.is_empty() {
@@ -1616,53 +1490,26 @@ impl ModuleConcatenationPlugin {
       batch.push(config);
     }
 
-    let mut readable_identifier_modules = IdentifierSet::default();
-    for config in &batch {
-      readable_identifier_modules.extend(config.get_modules().iter().copied());
-    }
-    for (_, warnings) in &empty_config_warnings {
-      for (_, warning) in warnings {
-        warning.collect_readable_identifier_modules(&mut readable_identifier_modules);
-      }
-    }
     let module_graph = compilation.get_module_graph();
     let module_static_cache = &compilation.module_static_cache;
     let compilation_context = &compilation.options.context;
-    readable_identifier_modules
-      .into_par_iter()
-      .for_each(|module_id| {
-        let _ = get_cached_readable_identifier(
-          &module_id,
-          module_graph,
-          module_static_cache,
-          compilation_context,
-        );
-      });
+    used_modules.into_par_iter().for_each(|module_id| {
+      let _ = get_cached_readable_identifier(
+        &module_id,
+        module_graph,
+        module_static_cache,
+        compilation_context,
+      );
+    });
 
-    // These lazy warnings inspect the current chunk graph, so materialize them before
-    // creating concatenated modules mutates that graph below.
-    let formatted_empty_config_warnings = empty_config_warnings
-      .into_par_iter()
-      .map(|(current_root, warnings)| {
-        let module_graph = compilation.get_module_graph();
-        let messages = warnings
-          .iter()
-          .map(|warning| {
-            OptimizationBailoutItem::Message(self.format_bailout_warning(
-              warning.0,
-              &warning.1,
-              module_graph,
-              compilation,
-            ))
-          })
-          .collect::<Vec<_>>();
-        (current_root, messages)
-      })
-      .collect::<Vec<_>>();
-    for (current_root, messages) in formatted_empty_config_warnings {
+    for (root, warnings) in empty_config_warnings {
       let module_graph = compilation.get_module_graph_mut();
-      let optimization_bailouts = module_graph.get_optimization_bailout_mut(&current_root);
-      optimization_bailouts.extend(messages);
+      let optimization_bailouts = module_graph.get_optimization_bailout_mut(&root);
+      optimization_bailouts.extend(
+        warnings
+          .into_iter()
+          .map(|warning| OptimizationBailoutItem::Deferred(Arc::new(warning))),
+      );
     }
     let new_modules = rspack_parallel::scope::<_, Result<_>>(|token| {
       batch.into_iter().for_each(|config| {
@@ -1804,62 +1651,37 @@ struct IncomingConnections {
   from_modules: IdentifierMap<Vec<CachedIncomingConnection>>,
 }
 
-enum IncomingModulesCacheEntry {
-  Modules(CachedIncomingModules),
-  RuntimeDependent(RuntimeDependentBailout),
-}
+type IncomingModulesCacheEntry =
+  std::result::Result<Arc<CachedIncomingModules>, Arc<RuntimeReferences>>;
 
-#[derive(Clone)]
-struct RuntimeDependentBailout {
-  expected_runtime: RuntimeSpec,
-  modules: Arc<[(ModuleIdentifier, RuntimeCondition)]>,
-}
-
-impl RuntimeDependentBailout {
-  fn warning(&self, module: ModuleIdentifier) -> Warning {
-    Warning::Problem(ConcatenationProblem::RuntimeDependent {
-      module,
-      expected_runtime: self.expected_runtime.clone(),
-      modules: Arc::clone(&self.modules),
-    })
-  }
-}
-
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct CachedIncomingModules {
-  modules: Arc<[CachedIncomingModule]>,
-  module_identifiers: Arc<[ModuleIdentifier]>,
+  modules: Vec<ModuleIdentifier>,
+  sorted_modules: OnceLock<Vec<ModuleIdentifier>>,
+  importers: OnceLock<Arc<[ChunkImporter]>>,
+  // Keep active dependencies grouped by importer in their original order.
+  non_esm: Option<Arc<UnsupportedReferences>>,
 }
 
-#[derive(Debug)]
-struct CachedIncomingModule {
-  module_identifier: ModuleIdentifier,
-  has_non_esm_connection: bool,
-}
-
-#[derive(Debug)]
-struct DifferentChunkModules {
-  root_chunks: Arc<SsoHashSet<ChunkUkey>>,
-  incoming_modules: Arc<[CachedIncomingModule]>,
-  modules: OnceLock<Arc<[ModuleIdentifier]>>,
-}
-
-impl DifferentChunkModules {
-  fn modules(&self, compilation: &Compilation) -> &[ModuleIdentifier] {
-    self.modules.get_or_init(|| {
-      let chunk_graph = &compilation.build_chunk_graph_artifact.chunk_graph;
+impl CachedIncomingModules {
+  // Roots in the same runtime have the same active importers, but each
+  // root can be covered by a different subset of those importers.
+  fn chunk_importers(&self, context: &ConcatenationSearchContext) -> Arc<[ChunkImporter]> {
+    Arc::clone(self.importers.get_or_init(|| {
+      let graph = &context.compilation.build_chunk_graph_artifact.chunk_graph;
       self
-        .incoming_modules
+        .modules
         .iter()
-        .filter_map(|incoming_module| {
-          (!self
-            .root_chunks
-            .is_subset(chunk_graph.get_module_chunks(incoming_module.module_identifier)))
-          .then_some(incoming_module.module_identifier)
+        .map(|&module| ChunkImporter {
+          module,
+          chunks: context.module_cache.get(&module).map_or_else(
+            || Arc::new(graph.get_module_chunks(module).clone()),
+            |cached| Arc::clone(&cached.chunks),
+          ),
+          name: OnceLock::new(),
         })
-        .collect::<Vec<_>>()
-        .into()
-    })
+        .collect()
+    }))
   }
 }
 
@@ -1875,7 +1697,7 @@ struct CachedOutgoingConnection {
 struct CachedIncomingConnection {
   connection: ModuleGraphConnection,
   active: bool,
-  is_esm: bool,
+  non_esm: Option<DependencyType>,
 }
 
 impl CachedIncomingConnection {
@@ -1897,7 +1719,7 @@ impl CachedIncomingConnection {
         side_effects_state_artifact,
         exports_info_artifact,
       ),
-      is_esm: is_esm_dep_like(dep),
+      non_esm: (!is_esm_dep_like(dep)).then(|| *dep.dependency_type()),
     }
   }
 }
@@ -1906,9 +1728,26 @@ impl CachedIncomingConnection {
 pub struct NoRuntimeModuleCache {
   runtime: RuntimeSpec,
   chunks: Arc<SsoHashSet<ChunkUkey>>,
+  named_chunks: OnceLock<Arc<NamedChunks>>,
   connections: Vec<CachedOutgoingConnection>,
   incomings: IncomingConnections,
   number_of_chunks: usize,
+}
+
+impl NoRuntimeModuleCache {
+  fn named_chunks(&self, compilation: &Compilation) -> Arc<NamedChunks> {
+    Arc::clone(self.named_chunks.get_or_init(|| {
+      let chunks = &compilation.build_chunk_graph_artifact.chunk_by_ukey;
+      Arc::new(NamedChunks {
+        names: self
+          .chunks
+          .iter()
+          .map(|key| (*key, chunks.expect_get(key).name().map(Into::into)))
+          .collect(),
+        all: OnceLock::new(),
+      })
+    }))
+  }
 }
 
 async fn create_concatenated_module(

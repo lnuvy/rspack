@@ -1,5 +1,4 @@
 use std::{
-  borrow::Cow,
   hash::BuildHasherDefault,
   sync::{
     Arc,
@@ -31,7 +30,7 @@ use crate::{
   ChunkGroupOrderKey, ChunkGroupUkey, ChunkHashesArtifact, ChunkUkey, Compilation,
   CompilationAssets, CompilationLogging, CompilerOptions, ConcatenatedModule, ExportsInfoArtifact,
   LogType, ModuleGraph, ModuleGraphCacheArtifact, ModuleIdentifier, ModuleIdsArtifact, ModuleRef,
-  OptimizationBailoutItem, ProvidedExports, SourceType, StealCell, UsedExports,
+  ProvidedExports, SourceType, StealCell, UsedExports,
   cache::{CacheInfo, CompilerCache},
   compilation::build_module_graph::{ExecutedRuntimeModule, ModuleExecutor},
   rspack_sources::BoxSource,
@@ -1407,10 +1406,7 @@ impl Stats<'_> {
         mgm
           .optimization_bailout
           .iter()
-          .map(|b| match b {
-            OptimizationBailoutItem::Message(msg) => Cow::Borrowed(msg.as_str()),
-            b => Cow::Owned(b.to_string()),
-          })
+          .map(|b| b.message(module_graph, &self.options().context))
           .collect(),
       );
     }
