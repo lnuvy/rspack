@@ -2,6 +2,7 @@ import binding from '@rspack/binding';
 import type { Source } from 'webpack-sources';
 import type { ResourceData } from './Resolver';
 import { SourceAdapter } from './util/source';
+import { copyBuildInfoFields, hydrateBuildInfo } from './BuildInfo';
 // patch buildInfo
 import './BuildInfo';
 
@@ -243,10 +244,17 @@ export const Module: {
       enumerable: true,
       configurable: true,
       get(this: Module): binding.BuildInfo {
-        return binding.moduleGetBuildInfo(this);
+        return hydrateBuildInfo(binding.moduleGetBuildInfo(this));
       },
       set(this: Module, value: binding.BuildInfo) {
-        binding.moduleSetBuildInfo(this, value);
+        if (
+          value === null ||
+          (typeof value !== 'object' && typeof value !== 'function')
+        ) {
+          throw new TypeError('buildInfo must be an object');
+        }
+        const target = hydrateBuildInfo(binding.moduleResetBuildInfo(this));
+        copyBuildInfoFields(target, value);
       },
     },
   };
