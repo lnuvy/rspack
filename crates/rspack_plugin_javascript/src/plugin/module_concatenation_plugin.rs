@@ -180,14 +180,12 @@ enum ConcatenationProblem {
   },
   MissingChunks {
     module: ModuleIdentifier,
-    root_chunks: Arc<NamedChunks>,
-    module_chunks: Arc<NamedChunks>,
+    chunks: Arc<MissingChunks>,
   },
   ReferencedFromNonModule(ModuleIdentifier),
   ReferencedFromDifferentChunks {
     module: ModuleIdentifier,
-    root_chunks: Arc<SsoHashSet<ChunkUkey>>,
-    importers: Arc<[ChunkImporter]>,
+    references: Arc<DifferentChunkReferences>,
   },
   RuntimeDependent {
     module: ModuleIdentifier,
@@ -197,6 +195,22 @@ enum ConcatenationProblem {
     module: ModuleIdentifier,
     references: Arc<UnsupportedReferences>,
   },
+}
+
+// A mismatch depends on the root. Share its detail only between candidates
+// that failed for the same reason during that root's search.
+#[derive(Debug)]
+struct MissingChunks {
+  root: Arc<NamedChunks>,
+  actual: Arc<NamedChunks>,
+  message: OnceLock<String>,
+}
+
+#[derive(Debug)]
+struct DifferentChunkReferences {
+  root_chunks: Arc<SsoHashSet<ChunkUkey>>,
+  importers: Arc<[ChunkImporter]>,
+  message: OnceLock<String>,
 }
 
 #[derive(Debug)]
@@ -257,7 +271,7 @@ impl OptimizationBailoutReason for ConcatenationWarning {
         .readable_identifier(context)
         .into_owned()
     };
-    match &self.problem {
+    let detail = match &self.problem {
       ConcatenationProblem::Ineligible { module, reason } => {
         let mut message = [PREFIX, candidate].concat();
         if *module != self.candidate {
@@ -268,45 +282,40 @@ impl OptimizationBailoutReason for ConcatenationWarning {
           message.push_str(": ");
           message.push_str(reason);
         }
-        message
+        return message;
       }
-      ConcatenationProblem::MissingChunks {
-        module,
-        root_chunks,
-        module_chunks,
-      } => {
-        let all = module_chunks
-          .all
-          .get_or_init(|| module_chunks.sorted_names(None));
-        format!(
-          "{PREFIX}{candidate}: Module {} is not in the same chunk(s) (expected in chunk(s) {}, module is in chunk(s) {all})",
-          name(*module),
-          root_chunks.sorted_names(Some(module_chunks)),
-        )
+      ConcatenationProblem::MissingChunks { module, chunks } => {
+        chunks.message.get_or_init(|| {
+          let actual = &chunks.actual;
+          let all = actual.all.get_or_init(|| actual.sorted_names(None));
+          format!(
+            "Module {} is not in the same chunk(s) (expected in chunk(s) {}, module is in chunk(s) {all})",
+            name(*module),
+            chunks.root.sorted_names(Some(actual)),
+          )
+        })
       }
-      ConcatenationProblem::ReferencedFromNonModule(module) => format!(
-        "{PREFIX}{candidate}: Module {} is referenced",
-        name(*module)
-      ),
-      ConcatenationProblem::ReferencedFromDifferentChunks {
-        module,
-        root_chunks,
-        importers,
-      } => {
-        let names = importers
-          .iter()
-          .filter(|origin| !root_chunks.is_subset(&origin.chunks))
-          .map(|origin| origin.name.get_or_init(|| name(origin.module)).as_str())
-          .sorted_unstable()
-          .as_slice()
-          .join(", ");
-        format!(
-          "{PREFIX}{candidate}: Module {} is referenced from different chunks by these modules: {names}",
-          name(*module)
-        )
+      ConcatenationProblem::ReferencedFromNonModule(module) => {
+        return format!("{PREFIX}{candidate}: Module {} is referenced", name(*module));
+      }
+      ConcatenationProblem::ReferencedFromDifferentChunks { module, references } => {
+        references.message.get_or_init(|| {
+          let names = references
+            .importers
+            .iter()
+            .filter(|origin| !references.root_chunks.is_subset(&origin.chunks))
+            .map(|origin| origin.name.get_or_init(|| name(origin.module)).as_str())
+            .sorted_unstable()
+            .as_slice()
+            .join(", ");
+          format!(
+            "Module {} is referenced from different chunks by these modules: {names}",
+            name(*module)
+          )
+        })
       }
       ConcatenationProblem::RuntimeDependent { module, references } => {
-        let detail = references.message.get_or_init(|| {
+        references.message.get_or_init(|| {
           let names = references
             .origins
             .iter()
@@ -323,11 +332,10 @@ impl OptimizationBailoutReason for ConcatenationWarning {
             "Module {} is runtime-dependent referenced by these modules: {names}",
             name(*module)
           )
-        });
-        [PREFIX, candidate, ": ", detail].concat()
+        })
       }
       ConcatenationProblem::UnsupportedSyntax { module, references } => {
-        let detail = references.message.get_or_init(|| {
+        references.message.get_or_init(|| {
           let names = references
             .origins
             .iter()
@@ -345,10 +353,10 @@ impl OptimizationBailoutReason for ConcatenationWarning {
             "Module {} is referenced from these modules with unsupported syntax: {names}",
             name(*module)
           )
-        });
-        [PREFIX, candidate, ": ", detail].concat()
+        })
       }
-    }
+    };
+    [PREFIX, candidate, ": ", detail].concat()
   }
 }
 
@@ -807,8 +815,11 @@ impl ModuleConcatenationPlugin {
     if !root_chunks.is_subset(&cached.chunks) {
       let problem = ConcatenationProblem::MissingChunks {
         module: *module_id,
-        root_chunks: module_cache[&config.root_module].named_chunks(compilation),
-        module_chunks: cached.named_chunks(compilation),
+        chunks: Arc::new(MissingChunks {
+          root: module_cache[&config.root_module].named_chunks(compilation),
+          actual: cached.named_chunks(compilation),
+          message: OnceLock::new(),
+        }),
       };
       state.statistics.incorrect_chunks += 1;
       state.failure_cache.insert(*module_id, problem.clone());
@@ -867,8 +878,11 @@ impl ModuleConcatenationPlugin {
       state.statistics.incorrect_chunks_of_importer += 1;
       let problem = ConcatenationProblem::ReferencedFromDifferentChunks {
         module: *module_id,
-        root_chunks: Arc::clone(root_chunks),
-        importers: incoming_modules.chunk_importers(context),
+        references: Arc::new(DifferentChunkReferences {
+          root_chunks: Arc::clone(root_chunks),
+          importers: incoming_modules.chunk_importers(context),
+          message: OnceLock::new(),
+        }),
       };
       state.failure_cache.insert(*module_id, problem.clone());
       return Some(problem);

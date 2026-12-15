@@ -23,7 +23,9 @@ export default {
 		};
 	},
 	check(stats) {
-		const { modules } = stats.toJson({ all: false, modules: true, optimizationBailout: true });
+		const read = () => stats.toJson({ all: false, modules: true, optimizationBailout: true }).modules;
+		const modules = read();
+		expect(read()).toEqual(modules);
 		const leaf = modules.find(m => m.name === "./a.js");
 		const prefix = `ModuleConcatenation bailout: Cannot concat with ${leaf.identifier}: Module ./a.js`;
 		const reasons = query => modules.find(m => m.name === `./abc.js?${query}`).optimizationBailout;
