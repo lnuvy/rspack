@@ -43,7 +43,9 @@ impl JsLoaderRspackPlugin {
 }
 
 fn use_parallel_v2() -> bool {
-  false
+  !cfg!(target_family = "wasm")
+    && !std::env::var("RSPACK_PARALLEL_LOADER")
+      .is_ok_and(|value| value.trim().eq_ignore_ascii_case("v1"))
 }
 
 fn is_parallel_js_loader(
