@@ -21,6 +21,12 @@ class Plugin {
 
       const clearedByMain = moduleOf('lib3.js')!.buildInfo;
       expect(Object.hasOwn(clearedByMain, 'onlyKey')).toBe(false);
+
+      const four = moduleOf('lib4.js')!.buildInfo;
+      expect(Object.hasOwn(four, 'dropOnMain')).toBe(false);
+      expect(four.keep).toBe('kept');
+      expect(four.addedOnMain).toBe('yes');
+      expect(four.verified).toBe(true);
     });
   }
 }
@@ -58,6 +64,22 @@ export default defineConfig({
           { loader: './main-delete-all-loader.mjs' },
           {
             loader: './worker-seed-single-loader.mjs',
+            parallel: true,
+            options: {},
+          },
+        ],
+      },
+      {
+        test: /lib4\.js/,
+        use: [
+          {
+            loader: './worker-verify-delete-loader.mjs',
+            parallel: true,
+            options: {},
+          },
+          { loader: './main-delete-loader.mjs' },
+          {
+            loader: './worker-seed-loader.mjs',
             parallel: true,
             options: {},
           },
